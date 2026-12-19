@@ -2,12 +2,16 @@ import base64
 import gzip
 import json
 import os
+import io
 import re
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urljoin
 
 import requests
+from PIL import Image, ImageOps
 from playwright.sync_api import sync_playwright
 
 E = os.environ
@@ -223,6 +227,65 @@ def run_agent(ctx, url, task, feedback):
         page.close()
 
 
+def ocr(png):
+    """Read a whole-dollar number from an embedded PNG: Tesseract first, vision model if Tesseract is missing."""
+    im = Image.open(io.BytesIO(png)).convert("RGBA")
+    bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+    bg.alpha_composite(im)
+    g = bg.convert("L")
+    if sum(g.getdata()) / (g.width * g.height) < 128:
+        g = ImageOps.invert(g)
+    g = ImageOps.autocontrast(g, cutoff=1).resize((g.width * 4, g.height * 4), Image.LANCZOS)
+    g = ImageOps.expand(g, border=24, fill=255).point(lambda p: 255 if p > 175 else 0)
+    with tempfile.NamedTemporaryFile(suffix=".png") as f:
+        g.save(f.name)
+        reads = []
+        try:
+            for psm in ("7", "6", "13"):
+                out = subprocess.run(["tesseract", f.name, "stdout", "--psm", psm, "-c",
+                                      "tessedit_char_whitelist=0123456789,$"],
+                                     capture_output=True, text=True, timeout=30).stdout
+                m = re.search(r"(\d{1,3}(?:,\d{3})+|\d{3,})", out)
+                if m:
+                    reads.append(int(m.group(1).replace(",", "")))
+        except FileNotFoundError:
+            buf = io.BytesIO()
+            g.save(buf, "PNG")
+            reads = [int(str(llm('Read the whole-dollar number in this image, every digit exactly. JSON {"value":123}',
+                                 buf.getvalue())["value"]).replace(",", "")) for _ in range(2)]
+    return max(reads, key=reads.count) if reads else None
+
+def embedded_images(html):
+    found = {}
+    for m in re.finditer(r"label[\"']?\s*:\s*[\"'](D\d{2})[\"'][\s\S]{0,400}?data:image/png;base64,([A-Za-z0-9+/=\s]+)", html):
+        found[m.group(1)] = m.group(2)
+    for m in re.finditer(r"data:image/png;base64,([A-Za-z0-9+/=\s]+)[\s\S]{0,400}?label[\"']?\s*:\s*[\"'](D\d{2})", html):
+        found.setdefault(m.group(2), m.group(1))
+    return {k: base64.b64decode(re.sub(r"\s", "", v)) for k, v in found.items()}
+
+def fast_extract(ctx, url):
+    """The chart page embeds each value as a PNG in its script: read those directly. None means use the general agent."""
+    page = ctx.new_page()
+    try:
+        page.goto(url, wait_until="networkidle")
+        page.wait_for_timeout(3000)
+        html, body = page.content(), page.inner_text("body")
+    finally:
+        page.close()
+    aid = re.search(r"assignment(?:\s*id)?[^\w]{0,12}([a-f0-9]{16,32})\b", html, re.I) or re.search(r"Assignment ID:\s*([a-f0-9]{16,32})", body, re.I)
+    imgs = embedded_images(html)
+    if not aid or len(imgs) < 2:
+        return None
+    values = {}
+    for label, png in sorted(imgs.items()):
+        v = ocr(png)
+        if v is None:
+            return None
+        values[label] = v
+    if all(v % 1000 == 0 for v in values.values()):
+        return None
+    return {"report.json": json.dumps({"assignment": aid.group(1), "values": values}, indent=2)}
+
 def publish(new_files, main_file):
     user = gh("GET", "/user")["login"]
     repo = f"/repos/{user}/{REPO}"
@@ -262,22 +325,42 @@ def best_score(text):
     return float(m.group(1).rstrip(".")) if m else 0.0
 
 
-def solve(ctx, page, link, feedback):
+def solve(ctx, page, link, feedback, use_agent):
     task_text, _ = get_task_context(page)
     target_url = urljoin(page.url, link.get_attribute("href"))
-    files, main_file = run_agent(ctx, target_url, task_text, feedback)
+    files = None
+    if not use_agent:
+        try:
+            files = fast_extract(ctx, target_url)
+        except Exception as e:
+            tg(f"Fast reader failed ({type(e).__name__}: {str(e)[:200]})")
+        if files:
+            main_file = "report.json"
+        else:
+            tg("Fast reader found no embedded values, using the general agent")
+    if not files:
+        files, main_file = run_agent(ctx, target_url, task_text, feedback)
     permalink = publish(files, main_file)
-    link.locator("xpath=following::input[1]").fill(permalink)
-    link.locator("xpath=following::button[contains(., 'Submit')][1]").click()
-    page.wait_for_timeout(20000)
+    box = page.locator("#q-night-chart-server")
+    if not box.count():
+        box = link.locator("xpath=following::input[1]")
+    box.fill(permalink)
+    box.locator("xpath=following::button[contains(., 'Submit')][1]").click()
+    page.wait_for_timeout(8000)
+    try:
+        page.get_by_role("button", name="Save", exact=True).first.click(timeout=5000)
+    except Exception:
+        pass
+    page.wait_for_timeout(8000)
+    fb = page.locator("#q-night-chart-server-feedback")
     after_text, _ = get_task_context(page)
+    fb_text = fb.inner_text() if fb.count() else ""
     tg(
         f"Submitted {permalink}\n"
         f"Files: {list(files.keys())}\n"
-        f"Best score: {best_score(after_text)}\n\n"
-        f"{after_text[-1500:]}"
+        f"Best score: {best_score(after_text)}\n\nFeedback: {fb_text}\n\n{after_text[-1200:]}"
     )
-    return f"Submitted files {list(files.keys())} (main={main_file}):\n{files.get(main_file, '')[:2000]}\nGrader feedback:\n{after_text[-1500:]}"
+    return f"Submitted files {list(files.keys())} (main={main_file}):\n{files.get(main_file, '')[:2000]}\nGrader feedback:\n{fb_text}\n{after_text[-1500:]}"
 
 
 def main():
@@ -290,6 +373,8 @@ def main():
             device_scale_factor=2,
             timezone_id="Asia/Kolkata",
         )
+        BLOCK = ("sentry-cdn.com", "goatcounter.com", "ytimg.com", "youtube.com")
+        ctx.route("**/*", lambda r: r.abort() if any(d in r.request.url for d in BLOCK) else r.continue_())
         page = ctx.new_page()
         loaded = beat = warned = 0
         tries, feedback = [], "none"
@@ -320,7 +405,7 @@ def main():
                 if is_open and best_score(task_text) < 1 and len(tries) < 4:
                     tries.append(now)
                     tg(f"Chart is open, attempt {len(tries)}")
-                    feedback = solve(ctx, page, link, feedback)
+                    feedback = solve(ctx, page, link, feedback, len(tries) > 1 or bool(E.get("FORCE_AGENT")))
 
                 if now - beat > 6 * 3600:
                     tg("Alive. " + ("Watching." if healthy else "BUT cannot see the question."))
